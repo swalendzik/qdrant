@@ -4,7 +4,7 @@ use std::iter::Peekable;
 use std::rc::Rc;
 
 use itertools::Itertools;
-use segment::data_types::facets::{FacetResponse, FacetValue};
+use segment::data_types::facets::{FacetResponse, FacetValue, FacetValueHit};
 use segment::types::{Payload, ScoredPoint};
 use shard::retrieve::record_internal::RecordInternal;
 use tinyvec::TinyVec;
@@ -107,19 +107,17 @@ impl Resolve for FacetResponse {
             })
             .collect();
 
-        let filtered_iters = responses.into_iter().map(|FacetResponse { hits }| {
-            hits.into_iter().filter_map(|mut hit| {
-                resolved_counts.get(&hit.value).map(|&count| {
-                    // Use the resolved count
-                    hit.count = count;
-                    hit
-                })
-            })
-        });
-
-        // Retain the original order of the hits (instead of always sorting in the same direction).
-        let resolved_hits =
-            MergeInOrder::new(filtered_iters, |hit| hit.value.clone(), resolution_count).collect();
+        // Replicas do not return hits in a consistent order: a local exact facet is ordered by
+        // value, while a remote replica answers ordered by count. Merging them by position
+        // would emit the same value more than once, so build the response from the resolved
+        // counts instead, in the same order as `FacetResponse::top_hits`: count descending,
+        // then value ascending.
+        let mut resolved_hits: Vec<FacetValueHit> = resolved_counts
+            .into_iter()
+            .map(|(value, count)| FacetValueHit { value, count })
+            .collect();
+        resolved_hits
+            .sort_unstable_by(|a, b| b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value)));
 
         // resolved_hits for ResolveCondition::All:
         // [
@@ -864,6 +862,40 @@ mod test {
     impl Resolve for Vec<Val> {
         fn resolve(values: Vec<Self>, condition: ResolveCondition) -> Self {
             Resolver::resolve(values, |val| val.0, PartialEq::eq, condition)
+        }
+    }
+
+    fn facet_hit(value: &str, count: usize) -> FacetValueHit {
+        FacetValueHit {
+            value: FacetValue::Keyword(value.to_string()),
+            count,
+        }
+    }
+
+    /// Replicas may return facet hits in different orders: a local exact facet
+    /// is ordered by value, while a remote replica answers ordered by count.
+    /// Each value must still appear exactly once in the resolved response.
+    #[test]
+    fn resolve_facet_with_different_hit_orders() {
+        // Ordered by value
+        let by_value = FacetResponse {
+            hits: vec![facet_hit("a", 1), facet_hit("b", 100)],
+        };
+        // Ordered by count, descending
+        let by_count = FacetResponse {
+            hits: vec![facet_hit("b", 100), facet_hit("a", 1)],
+        };
+
+        for condition in [ResolveCondition::All, ResolveCondition::Majority] {
+            let resolved = FacetResponse::resolve(
+                vec![by_value.clone(), by_count.clone(), by_value.clone()],
+                condition,
+            );
+            assert_eq!(
+                resolved.hits,
+                vec![facet_hit("b", 100), facet_hit("a", 1)],
+                "{condition:?}",
+            );
         }
     }
 }
